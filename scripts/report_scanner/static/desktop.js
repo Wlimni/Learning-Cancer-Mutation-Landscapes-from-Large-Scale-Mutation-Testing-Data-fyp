@@ -15,18 +15,79 @@ let resultsLoaded = false;
 let reportSnapshot = null;
 let actionPending = false;
 let requestRevision = 0;
-let errorTimer = null;
+let toastTimer;
+let toastReturnFocus;
+let serverError = "";
+let statusFailed = false;
 const exportPdf = byId("export-pdf");
+const reportPane = byId("pane-report");
+const reportTab = byId("tab-report");
+const reportHint = byId("report-hint");
+const lookupProgress = byId("lookup-progress");
+const dnaLoader = byId("dna-loader");
+let skeletonTimer;
+let loadingState = "";
+const resetDialog = byId("reset-dialog");
+const lookupActions = byId("lookup-actions");
+let lookupSubmitted = false;
+const toast = byId("feedback-toast");
+const dismissToast = byId("dismiss-toast");
 
-function message(id, text, timeout = 0) {
-  if (id === "error") window.clearTimeout(errorTimer);
+function message(id, text) {
   const element = byId(id);
   if (element.textContent !== text) element.textContent = text;
   element.hidden = !text;
-  if (id === "error" && text && timeout) {
-    errorTimer = window.setTimeout(() => message(id, ""), timeout);
+}
+
+function closeToast() {
+  window.clearTimeout(toastTimer);
+  if (document.activeElement === dismissToast) toastReturnFocus?.focus();
+  toast.classList.remove("is-visible");
+  dismissToast.hidden = true;
+  if (reportPane) {
+    byId("lookup-announcement").textContent = "";
+    byId("error-announcement").textContent = "";
+  } else {
+    byId("toast-message").textContent = "";
   }
 }
+
+function scheduleToastDismissal() {
+  window.clearTimeout(toastTimer);
+  if (toast.dataset.tone !== "progress" && toast.classList.contains("is-visible") &&
+      !toast.matches(":hover, :focus-within")) {
+    toastTimer = window.setTimeout(closeToast, 6000);
+  }
+}
+
+function showError(id, text) {
+  message(id, lookupProgress ? "" : text);
+  showToast(text, "error");
+}
+
+function showToast(text, tone) {
+  toastReturnFocus = document.activeElement === dismissToast ? toastReturnFocus : document.activeElement;
+  byId("toast-message").textContent = text;
+  if (reportPane) {
+    toast.dataset.tone = tone;
+    const icon = byId("toast-icon");
+    (icon.querySelector(".notice-glyph") || icon).textContent = tone === "error" ? "!" : tone === "info" ? "i" : "";
+    byId("error-announcement").textContent = tone === "error" ? text : "";
+    byId("lookup-announcement").textContent = tone === "error" ? "" : text;
+  }
+  dismissToast.hidden = false;
+  toast.classList.add("is-visible");
+  scheduleToastDismissal();
+}
+
+dismissToast.addEventListener("click", closeToast);
+toast.addEventListener("pointerenter", () => window.clearTimeout(toastTimer));
+toast.addEventListener("pointerleave", scheduleToastDismissal);
+toast.addEventListener("focusin", () => window.clearTimeout(toastTimer));
+toast.addEventListener("focusout", () => window.setTimeout(scheduleToastDismissal, 0));
+toast.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") closeToast();
+});
 
 async function post(path, data) {
   const response = await fetch(path, {
@@ -74,12 +135,33 @@ function addTable(container, title, headings, rows, empty) {
 }
 
 function setExportAvailable(available) {
-  if (exportPdf) exportPdf.hidden = exportPdf.disabled = !available;
+  exportPdf.hidden = exportPdf.disabled = !available;
+  if (reportPane) {
+    if (reportTab.hasAttribute("aria-disabled")) {
+      reportTab.setAttribute("aria-disabled", String(!available));
+      if (!available && reportTab.getAttribute("aria-selected") === "true") showTab("findings");
+    } else if (reportHint) {
+      reportTab.disabled = !available;
+      reportHint.hidden = available;
+      if (available) reportTab.removeAttribute("aria-describedby");
+      else reportTab.setAttribute("aria-describedby", "report-hint");
+      if (!available && reportTab.getAttribute("aria-selected") === "true") showTab("findings");
+    } else {
+      byId("workflow-empty").hidden = available;
+    }
+    reportStage.hidden = !available;
+  }
 }
 
 function setRunCompleted(completed) {
   byId("run").dataset.settled = String(completed);
-  byId("run-label").textContent = completed ? "Re-Run GENIE lookup" : "Run GENIE lookup";
+  updateRunLabel();
+}
+
+function updateRunLabel() {
+  const run = byId("run");
+  byId("run-label").textContent = run.dataset.busy === "true" ? "Searching GENIE…"
+    : run.dataset.settled === "true" ? "Rerun GENIE lookup" : "Run GENIE lookup";
 }
 
 exportPdf?.addEventListener("click", () => {
@@ -97,7 +179,9 @@ const firstPage = reportStage.querySelector(".page");
 
 // Keep the paper at A4 dimensions so the preview and print use the same line breaks.
 new ResizeObserver(([entry]) => {
-  reportStage.style.setProperty("--preview-scale", Math.min(1, entry.contentRect.width / firstPage.offsetWidth));
+  if (entry.contentRect.width && firstPage.offsetWidth) {
+    reportStage.style.setProperty("--preview-scale", Math.min(1, entry.contentRect.width / firstPage.offsetWidth));
+  }
 }).observe(reportStage);
 
 function clearReportPages() {
@@ -168,6 +252,15 @@ function paginateResults(panel) {
   });
 }
 
+const SMALL_TESTED_COHORT = 100;
+
+function comparisonFrequency(observed, tested, pct) {
+  if (!tested) return "No jointly tested patients";
+  const rate = pct > 0 && pct < 0.01 ? "<0.01%" : pct.toFixed(2) + "%";
+  const sparse = tested < SMALL_TESTED_COHORT ? " · Small cohort" : "";
+  return `${observed.toLocaleString()} / ${tested.toLocaleString()} (${rate})${sparse}`;
+}
+
 function showResults(results) {
   reportSnapshot = results;
   updateSummary();
@@ -182,6 +275,27 @@ function showResults(results) {
     const text = document.createElement("p");
     text.textContent = `Showing ${results.combinations.length} of ${results.total_combinations} combinations. Increase the minimum count to narrow the results.`;
     panel.append(text);
+  }
+  addTable(panel, "Other cancer types",
+    ["Findings", `${results.cancer_type} observed / tested`, "Other cancer type", "Other observed / tested"],
+    results.other_cancers.map((r) => [
+      r.combination.join(" + "),
+      comparisonFrequency(r.selected_observed, r.selected_tested, r.selected_pct),
+      r.other_cancer,
+      comparisonFrequency(r.other_observed, r.other_tested, r.other_pct),
+    ]),
+    results.other_cancers_limited
+      ? "Too many cross-cancer comparisons. Raise Min. patients to show this section."
+      : "No other cancer types met the count threshold with a higher frequency or unavailable selected-cohort coverage.");
+  if (results.other_cancers.length) {
+    const note = document.createElement("p");
+    note.textContent = `Shows higher observed frequencies and combinations with no testing coverage in the selected cohort. Small cohort means fewer than ${SMALL_TESTED_COHORT} jointly tested patients. Differences are descriptive.`;
+    panel.append(note);
+  }
+  if (results.total_other_cancers > results.other_cancers.length) {
+    const note = document.createElement("p");
+    note.textContent = `Showing ${results.other_cancers.length} of ${results.total_other_cancers} cross-cancer comparisons.`;
+    panel.append(note);
   }
   addTable(panel, "Phase 2 gene-pair evidence", ["Gene pair", "Direction", "q-value", "Replicated"],
     results.phase2_pairs.map((r) => [r.Gene_A + " + " + r.Gene_B, r.direction, r.q_value.toPrecision(3), r.replicated ? "Yes" : "No"]),
@@ -254,6 +368,7 @@ function updateSummary() {
 
 function clearEditor() {
   form.reset();
+  clearValidation();
   findingRows.replaceChildren();
   addFinding();
   addFinding("uncertain");
@@ -261,6 +376,7 @@ function clearEditor() {
   draft = null;
   byId("import-draft").hidden = true;
   message("error", "");
+  closeToast();
   message("review-note", "");
   updateSummary();
 }
@@ -270,20 +386,38 @@ function reviewMessage(text, warning = false) {
   message("review-note", text);
 }
 
-function importDraft() {
+function importDraft(keepEntries = false) {
   if (!draft) return;
-  findingRows.replaceChildren();
-  byId("cancer").value = draft.cancer_type || byId("cancer").value;
+  const findingKey = (gene, detail) => `${gene.trim()} ${detail.trim().replace(/^p\./i, "")}`.toUpperCase();
+  const existing = new Set();
+  if (keepEntries) {
+    for (const row of [...findingRows.children]) {
+      const gene = row.querySelector(".gene").value.trim();
+      const detail = row.querySelector(".alteration").value.trim();
+      if (gene || detail) existing.add(findingKey(gene, detail));
+      else row.remove();
+    }
+  } else {
+    findingRows.replaceChildren();
+  }
+  if ((!keepEntries || !byId("cancer").value.trim()) && draft.cancer_type) {
+    byId("cancer").value = draft.cancer_type;
+  }
   for (const [group, findings] of [["driver", draft.drivers], ["uncertain", draft.uncertain]]) {
     for (const finding of findings) {
       const [gene, ...detail] = finding.trim().split(/\s+/);
-      addFinding(group, gene, detail.join(" "));
+      const alteration = detail.join(" ");
+      const key = findingKey(gene, alteration);
+      if (keepEntries && existing.has(key)) continue;
+      addFinding(group, gene, alteration);
+      if (keepEntries) existing.add(key);
     }
   }
   if (!findingRows.children.length) addFinding();
   updateSummary();
   edited = false;
   byId("import-draft").hidden = true;
+  if (reportPane) return;
   const hasFindings = draft.drivers.length || draft.uncertain.length;
   reviewMessage(hasFindings
     ? `${draft.method} extracted a draft. Check each finding and report group before running the lookup.`
@@ -305,14 +439,19 @@ async function loadOptions() {
   }
 }
 
-function suggestGenes(input) {
+function suggestGenes(input, openPicker = false) {
   const prefix = input.value.trim().toUpperCase();
   const options = byId("gene-options");
   options.replaceChildren();
-  if (prefix.length < 2) return;
+  if (!lookupProgress && prefix.length < 2) return;
+  const limit = lookupProgress ? 60 : 12;
   for (const [key, gene] of geneSymbols) {
     if (key.startsWith(prefix)) options.append(new Option(gene, gene));
-    if (options.children.length >= 12) break;
+    if (options.children.length >= limit) break;
+  }
+  if (openPicker) {
+    input.focus();
+    input.showPicker?.();
   }
 }
 
@@ -328,11 +467,7 @@ function collectFindings() {
     const detail = row.querySelector(".alteration").value.trim();
     if (!entered && !detail) continue;
     if (!entered) {
-      message("error", "Enter the gene for this alteration.");
-      if (byId("pane-findings").classList.contains("ep-on")) {
-        geneInput.setCustomValidity("Enter the gene for this alteration.");
-        geneInput.reportValidity();
-      }
+      flagField(geneInput, "Enter the gene for this alteration.");
       return null;
     }
     const gene = geneSymbols.get(entered.toUpperCase()) ?? entered;
@@ -341,11 +476,41 @@ function collectFindings() {
   return findings;
 }
 
+function flagField(field, text) {
+  showTab("findings");
+  field.setAttribute("aria-invalid", "true");
+  if (lookupProgress) {
+    showError("error", text);
+  } else {
+    field.setAttribute("aria-describedby", "error");
+    showError("error", text);
+  }
+  field.focus();
+  toastReturnFocus = field;
+}
+
+function clearValidation() {
+  for (const field of form.querySelectorAll('[aria-invalid="true"]')) {
+    field.removeAttribute("aria-invalid");
+    field.removeAttribute("aria-describedby");
+  }
+}
+
+function findingsChanged() {
+  const field = form.querySelector('[aria-invalid="true"]');
+  if (field?.matches(".gene") && field.isConnected && !field.value.trim() &&
+      field.closest(".finding-row").querySelector(".alteration").value.trim()) return;
+  if (field && !field.matches(".gene") && !field.validity.valid) return;
+  clearValidation();
+  message("error", "");
+  closeToast();
+}
+
 form.addEventListener("input", (event) => {
   edited = true;
   updateSummary();
   if (event.target.matches(".gene")) suggestGenes(event.target);
-  event.target.closest(".finding-row")?.querySelector(".gene").setCustomValidity("");
+  findingsChanged();
 });
 
 byId("add-finding").addEventListener("click", () => {
@@ -354,32 +519,66 @@ byId("add-finding").addEventListener("click", () => {
 });
 
 findingRows.addEventListener("click", (event) => {
+  const picker = event.target.closest(".pick-gene");
+  if (picker) {
+    suggestGenes(picker.parentElement.querySelector(".gene"), true);
+    return;
+  }
   const button = event.target.closest(".remove-row");
   if (!button) return;
   edited = true;
   const row = button.closest(".finding-row");
   const next = row.nextElementSibling || row.previousElementSibling;
   row.remove();
+  findingsChanged();
   updateSummary();
   (next?.querySelector(".gene") || byId("add-finding")).focus();
 });
 
 byId("import-draft").addEventListener("click", () => {
   importDraft();
+  findingsChanged();
   byId("cancer").focus();
 });
 
-// Panel tabs: 1 · Import, 2 · Findings
 const tabs = [...document.querySelectorAll(".ep-tab")];
 function showTab(name) {
+  if (name === "report" && (reportTab.disabled || reportTab.getAttribute("aria-disabled") === "true")) return;
   for (const tab of tabs) {
     const on = tab.dataset.t === name;
     tab.classList.toggle("ep-on", on);
     tab.setAttribute("aria-selected", String(on));
-    byId(tab.getAttribute("aria-controls")).classList.toggle("ep-on", on);
+    tab.tabIndex = on ? 0 : -1;
+    const pane = byId(tab.getAttribute("aria-controls"));
+    pane.classList.toggle("ep-on", on);
+    if (pane === reportPane) pane.hidden = !on;
   }
+  if (reportPane) lookupActions.hidden = name !== "findings";
+  if (lookupProgress) lookupProgress.hidden = name !== "findings" || byId("run").dataset.busy !== "true";
 }
-for (const tab of tabs) tab.addEventListener("click", () => showTab(tab.dataset.t));
+for (const tab of tabs) {
+  tab.addEventListener("click", () => {
+    if (tab.getAttribute("aria-disabled") === "true") {
+      showToast("Run a lookup to unlock the Report tab.", "info");
+      return;
+    }
+    showTab(tab.dataset.t);
+  });
+}
+byId("edit-findings")?.addEventListener("click", () => {
+  showTab("findings");
+  byId("cancer").focus();
+});
+byId("tab-import").parentElement.addEventListener("keydown", (event) => {
+  const focusableTabs = tabs.filter(tab => !tab.disabled);
+  const index = focusableTabs.indexOf(event.target);
+  if (index < 0 || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+  event.preventDefault();
+  const next = event.key === "Home" ? focusableTabs[0] : event.key === "End" ? focusableTabs.at(-1)
+    : focusableTabs[(index + (event.key === "ArrowRight" ? 1 : focusableTabs.length - 1)) % focusableTabs.length];
+  showTab(next.dataset.t);
+  next.focus();
+});
 
 // Drag the panel edge to resize it, like the report editor.
 const panel = byId("ep-panel");
@@ -398,43 +597,54 @@ byId("ep-drag").addEventListener("pointerdown", (event) => {
   handle.addEventListener("pointerup", stop);
 });
 
-const loadingPanel = document.createElement("div");
-loadingPanel.id = "lookup-loading";
-loadingPanel.className = "lookup-loading";
-loadingPanel.hidden = true;
-loadingPanel.setAttribute("aria-hidden", "true");
-const loadingCard = document.createElement("div");
-loadingCard.className = "lookup-loading-card";
-const loadingLabel = document.createElement("strong");
-loadingCard.append(loadingLabel);
-loadingPanel.append(loadingCard);
-document.body.append(loadingPanel);
+if (!reportPane) {
+  fetch("/static/dna-trail.svg")
+    .then((response) => response.ok ? response.text() : "")
+    .then((source) => {
+      const svg = new DOMParser().parseFromString(source, "image/svg+xml").documentElement;
+      if (svg.localName !== "svg") return;
+      svg.setAttribute("aria-hidden", "true");
+      svg.classList.add("header-dna");
+      for (const trail of svg.querySelectorAll(".dna-trail")) trail.remove();
+      document.querySelector(".ep-hd").prepend(svg);
+    })
+    .catch(() => { /* Header art is optional. */ });
+}
 
-fetch("/static/dna-trail.svg")
-  .then((response) => response.ok ? response.text() : "")
-  .then((source) => {
-    const svg = new DOMParser().parseFromString(source, "image/svg+xml").documentElement;
-    if (svg.localName !== "svg") return;
-    svg.setAttribute("aria-hidden", "true");
-    for (const [selector, className] of [[".ep-hd", "header-dna"], [".page-head", "report-banner-dna"]]) {
-      const backdrop = svg.cloneNode(true);
-      backdrop.classList.add(className);
-      // Each decorative copy has its own SVG IDs and no animated highlights.
-      for (const element of backdrop.querySelectorAll("[id]")) element.id = className + "-" + element.id;
-      for (const element of backdrop.querySelectorAll("use")) {
-        if (element.classList.contains("dna-trail")) element.remove();
-        else element.setAttribute("href", "#" + className + "-" + element.getAttribute("href").slice(1));
+function setLoading(label = "", state = "") {
+  const running = state === "running";
+  const run = byId("run");
+  if (lookupProgress) {
+    if (state !== loadingState) {
+      window.clearTimeout(skeletonTimer);
+      byId("lookup-skeleton").hidden = true;
+      if (dnaLoader) {
+        dnaLoader.hidden = true;
+        byId("dna-loader-label").textContent = label;
+        byId("lookup-announcement").textContent = label;
+        if (label) {
+          skeletonTimer = window.setTimeout(() => {
+            dnaLoader.hidden = false;
+            byId("lookup-skeleton").hidden = !running;
+          }, 180);
+        }
+      } else if (label) {
+        showToast(label, "progress");
+        if (running) skeletonTimer = window.setTimeout(() => { byId("lookup-skeleton").hidden = false; }, 180);
+      } else if (toast.dataset.tone === "progress") {
+        closeToast();
       }
-      document.querySelector(selector).prepend(backdrop);
+      loadingState = state;
     }
-    loadingCard.prepend(svg);
-  })
-  .catch(() => { /* The loading text remains available. */ });
-
-function setLoading(label = "") {
+    lookupProgress.hidden = !running || lookupActions.hidden;
+    if (reportHint && reportTab.disabled) message("report-hint", running
+      ? "Report unlocks when the lookup finishes." : "Run a lookup to unlock the Report tab.");
+  }
   if (label) message("status", label);
-  loadingLabel.textContent = label;
-  loadingPanel.hidden = !label;
+  byId("status").dataset.busy = String(Boolean(label));
+  run.dataset.busy = String(running);
+  byId("scan-report").textContent = state === "extracting" ? "Scanning report…" : "Scan report";
+  updateRunLabel();
   byId("results").setAttribute("aria-busy", String(Boolean(label)));
 }
 
@@ -445,7 +655,10 @@ async function refresh() {
     if (!response.ok) throw new Error("The laptop server is unavailable.");
     const data = await response.json();
     if (revision !== requestRevision) return;
+    statusFailed = false;
     if (pairing !== data.pairing) {
+      serverError = "";
+      lookupSubmitted = false;
       pairing = data.pairing;
       byId("qr").src = "/qr.svg?" + encodeURIComponent(pairing);
       byId("phone-link").href = data.phone_url;
@@ -461,25 +674,32 @@ async function refresh() {
       draftLoaded = resultsLoaded = false;
       setRunCompleted(false);
       setExportAvailable(false);
+      if (reportPane) message("reset-error", "");
     }
     const status = {
-      waiting: "Import a report or enter findings manually.",
+      waiting: reportPane ? "" : "Import a report or enter findings manually.",
       extracting: "Extracting report findings…",
       review: "Ready for review",
       running: "Searching GENIE…",
-      complete: "Lookup complete",
+      complete: reportPane ? "" : "Lookup complete",
     };
     if (!actionPending) {
       message("status", status[data.state]);
-      setLoading(["running", "extracting"].includes(data.state) ? status[data.state] : "");
+      setLoading(["running", "extracting"].includes(data.state) ? status[data.state] : "", data.state);
     }
     const acceptingReport = ["waiting", "extracting"].includes(data.state);
     byId("phone-intake").hidden = data.state !== "waiting";
     byId("phone-link").hidden = data.expired;
-    message("phone-help", data.expired ? "Phone link expired. Select New for a new QR code." : "Scan on the same Wi-Fi.");
+    const renewPhoneLink = byId("renew-phone-link");
+    if (renewPhoneLink) renewPhoneLink.hidden = !data.expired;
+    message("phone-help", data.expired
+      ? (renewPhoneLink ? "This QR code has expired." : "Phone link expired. Select New for a new QR code.")
+      : "Scan on the same Wi-Fi.");
     uploadForm.hidden = !acceptingReport;
-    byId("import-done").hidden = acceptingReport ||
-      !(data.draft?.drivers.length || data.draft?.uncertain.length);
+    const hasScannedFindings = data.draft?.drivers.length || data.draft?.uncertain.length;
+    if (!reportPane) {
+      byId("import-done").hidden = acceptingReport || !hasScannedFindings;
+    }
     byId("upload-fields").disabled = data.state !== "waiting" || actionPending;
     byId("reset").disabled = ["extracting", "running"].includes(data.state) || actionPending;
     const busy = ["extracting", "running"].includes(data.state) || actionPending;
@@ -489,7 +709,18 @@ async function refresh() {
     setExportAvailable(data.state === "complete" && Boolean(data.results) && !busy);
     if (data.draft && !draftLoaded) {
       draft = data.draft;
-      if (edited) {
+      if (reportPane) {
+        if (hasScannedFindings) {
+          clearValidation();
+          importDraft(edited);
+        }
+        if (data.state === "review") {
+          showToast(hasScannedFindings
+            ? "Findings added. Review the genes, alterations and groups before running the lookup."
+            : "No findings found. Enter them manually or try a clearer report.",
+          hasScannedFindings ? "success" : "info");
+        }
+      } else if (edited) {
         if (draft.drivers.length || draft.uncertain.length) {
           byId("import-draft").hidden = false;
           reviewMessage("A scan is ready. Your entries are still here. Replace them with the scan if you want to review it.");
@@ -503,17 +734,31 @@ async function refresh() {
       showTab("findings");
     }
     if (data.results && !resultsLoaded) {
+      if (reportPane) showTab("report");
       showResults(data.results);
       setRunCompleted(true);
-      reviewMessage("Lookup complete. You can export the report as a PDF.");
+      if (reportPane && lookupSubmitted) {
+        byId("tab-report").focus();
+        showToast("Lookup complete. The report is ready to export.", "success");
+      } else if (!reportPane) {
+        reviewMessage("Lookup complete. You can export the report as a PDF.");
+      }
+      lookupSubmitted = false;
       resultsLoaded = true;
       byId("empty-state").hidden = true;
     }
-    if (data.error) message("error", data.error);
+    if (data.error && data.error !== serverError && !actionPending) {
+      if (reportPane && lookupSubmitted) showTab("findings");
+      lookupSubmitted = false;
+      showError("error", data.error);
+    }
+    if (!actionPending) serverError = data.error || "";
   } catch (err) {
     if (revision === requestRevision && !actionPending) {
       setLoading();
       message("status", err.message);
+      if (!statusFailed) showError("status", err.message);
+      statusFailed = true;
     }
   } finally {
     window.setTimeout(refresh, 900);
@@ -525,6 +770,7 @@ function selectReport(file) {
   message("selected-report", file ? file.name : "PDF, JPEG, PNG or HEIC.");
   byId("scan-report").disabled = !file;
   message("upload-error", "");
+  closeToast();
 }
 
 filePicker.addEventListener("change", () => selectReport(filePicker.files[0] ?? null));
@@ -533,11 +779,12 @@ uploadForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   if (!selectedReport || actionPending) return;
   message("upload-error", "");
+  closeToast();
   const data = new FormData();
   data.append("report", selectedReport);
   actionPending = true;
   requestRevision++;
-  setLoading("Extracting report findings…");
+  setLoading("Extracting report findings…", "extracting");
   byId("upload-fields").disabled = true;
   try {
     const response = await fetch("/api/upload", {
@@ -550,7 +797,8 @@ uploadForm.addEventListener("submit", async (event) => {
     uploadForm.hidden = true;
     message("status", "Ready for review");
   } catch (err) {
-    message("upload-error", err.message);
+    message("status", "Choose a report to try again or enter findings manually.");
+    showError("upload-error", err.message);
     byId("upload-fields").disabled = false;
   } finally {
     setLoading();
@@ -559,40 +807,69 @@ uploadForm.addEventListener("submit", async (event) => {
   }
 });
 
-byId("reset").addEventListener("click", async () => {
+function confirmReset() {
+  if (actionPending || byId("reset").disabled) return;
+  if (resetDialog) {
+    resetDialog.returnValue = "";
+    resetDialog.showModal();
+  } else {
+    resetLookup();
+  }
+}
+byId("reset").addEventListener("click", confirmReset);
+byId("renew-phone-link")?.addEventListener("click", confirmReset);
+resetDialog?.addEventListener("close", () => {
+  if (resetDialog.returnValue === "reset") resetLookup();
+});
+
+async function resetLookup() {
   actionPending = true;
   byId("reset").disabled = true;
   setExportAvailable(false);
   message("error", "");
+  if (reportPane) message("reset-error", "");
   try {
     await post("/api/reset", {});
   } catch (err) {
-    message("error", err.message);
+    showError(reportPane ? "reset-error" : "error", err.message);
   } finally {
     actionPending = false;
   }
-});
+}
 
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
   if (!pairing || actionPending) return;
+  clearValidation();
   const findings = collectFindings();
   if (!findings) return;
-  if (!findings.driver.length && !findings.uncertain.length) {
-    message("error", "No information yet. Import a report or enter findings first.", 4000);
+  if (lookupProgress && new Set([...findings.driver, ...findings.uncertain].map(finding =>
+    finding.replace(/ p\./i, " ").toUpperCase())).size < 2) {
+    message("error", "");
+    showToast("Enter at least two distinct findings before running the lookup.", "error");
     return;
   }
-  if (!form.checkValidity()) {
-    if (byId("pane-findings").classList.contains("ep-on")) form.reportValidity();
-    message("error", "Check the cancer type and minimum patient count.");
+  if (!findings.driver.length && !findings.uncertain.length) {
+    showError("error", "Import a report or enter at least two findings.");
+    return;
+  }
+  const invalidField = form.querySelector(":invalid:not(fieldset)");
+  if (invalidField) {
+    flagField(invalidField, invalidField.id === "cancer"
+      ? "Enter a GENIE cancer type."
+      : "Enter a whole number from 1 to 10,000 for minimum patients.");
     return;
   }
   actionPending = true;
   requestRevision++;
-  setLoading("Searching GENIE…");
+  closeToast();
   setExportAvailable(false);
-  message("status", "Searching GENIE…");
+  setLoading("Searching GENIE…", "running");
   byId("run").disabled = true;
+  if (lookupProgress) {
+    byId("review-fields").disabled = true;
+    byId("reset").disabled = true;
+  }
   message("error", "");
   try {
     await post("/api/lookup", {
@@ -600,8 +877,10 @@ form.addEventListener("submit", async (event) => {
       cancer_type: byId("cancer").value,
       drivers: findings.driver.join("\n"),
       uncertain: findings.uncertain.join("\n"),
-      min_observed: Number(byId("minimum").value),
+      min_observed: Number(byId("minimum").value || "1"),
     });
+    lookupSubmitted = true;
+    serverError = "";
     reportSnapshot = null;
     clearReportPages();
     byId("foot-date").textContent = "";
@@ -611,7 +890,13 @@ form.addEventListener("submit", async (event) => {
     updateSummary();
   } catch (err) {
     setLoading();
-    message("error", err.message);
+    message("status", "Check the lookup settings and try again.");
+    showError("error", err.message);
+    if (lookupProgress) {
+      byId("review-fields").disabled = false;
+      byId("run").disabled = false;
+      byId("reset").disabled = false;
+    }
   } finally {
     requestRevision++;
     actionPending = false;

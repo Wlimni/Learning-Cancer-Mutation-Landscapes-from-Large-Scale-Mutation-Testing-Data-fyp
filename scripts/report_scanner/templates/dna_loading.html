@@ -1,0 +1,6 @@
+<div id="dna-loader" class="dna-loader" aria-hidden="true"{% if not extracting %} hidden{% endif %}>
+  <div class="dna-loader-card">
+    {% with dna_animated = true %}{% include 'dna_icon.html' %}{% endwith %}
+    <p id="dna-loader-label">{% if extracting %}Extracting report findings…{% endif %}</p>
+  </div>
+</div>

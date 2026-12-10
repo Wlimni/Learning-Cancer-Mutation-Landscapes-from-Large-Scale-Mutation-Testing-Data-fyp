@@ -94,10 +94,11 @@ def create_app(phone_host, port):
         )
         return response
 
-    @app.get("/")
-    def desktop():
+    @app.get("/", defaults={"layout": "split"})
+    @app.get("/workflow", defaults={"layout": "workflow"})
+    def desktop(layout):
         desktop_only()
-        return render_template("desktop.html")
+        return render_template("desktop.html", layout=layout)
 
     def phone_url():
         return f"http://{phone_host}:{port}/capture/{session.token}"
@@ -156,6 +157,13 @@ def create_app(phone_host, port):
             sent = current.status != "waiting"
         return render_template("phone.html", sent=sent, token=token)
 
+    @app.errorhandler(404)
+    def missing_phone_session(error):
+        if request.endpoint in {"capture", "upload"}:
+            return render_template("phone.html", expired=True,
+                                   error="This phone upload link is no longer available."), 404
+        return error
+
     def process_upload(token, *, from_phone):
         with lock:
             if from_phone:
@@ -188,7 +196,7 @@ def create_app(phone_host, port):
     def upload(token):
         error, code = process_upload(token, from_phone=True)
         if code == 409:
-            abort(409, description=error)
+            return render_template("phone.html", sent=True, error=error), code
         return render_template("phone.html", sent=not error, token=token, error=error), code
 
     @app.post("/api/upload")
@@ -222,8 +230,9 @@ def create_app(phone_host, port):
     def lookup(current, cancer, drivers, uncertain, minimum):
         try:
             tables = scan_report(cancer, drivers, uncertain, min_observed=minimum,
-                                 max_combinations=COMBINATION_LIMIT)
+                                 max_combinations=COMBINATION_LIMIT, compare_cancers=True)
             combinations = tables["combinations"]
+            other_cancers = tables["other_cancers"]
             report = {
                 "dataset": "AACR Project GENIE",
                 "cancer_type": cancer,
@@ -232,9 +241,13 @@ def create_app(phone_host, port):
                 "findings": tables["findings"].to_dict("records"),
                 "combinations": combinations.to_dict("records"),
                 "total_combinations": len(combinations),
+                "other_cancers": other_cancers,
+                "total_other_cancers": len(other_cancers),
+                "other_cancers_limited": tables["other_cancers_limited"],
                 "phase2_pairs": tables["phase2_pairs"].to_dict("records"),
             }
-            preview = {**report, "combinations": report["combinations"][:200]}
+            preview = {**report, "combinations": report["combinations"][:200],
+                       "other_cancers": other_cancers[:200]}
             with lock:
                 current.report, current.results, current.status = report, preview, "complete"
         except (FileNotFoundError, ValueError) as exc:

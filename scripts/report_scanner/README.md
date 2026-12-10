@@ -1,7 +1,7 @@
 # Phone report scanner
 
 Scan a report directly on the laptop or send it from a phone using the QR code.
-The right-hand editor accepts manually entered findings or a scanned draft.
+The editor accepts manually entered findings or a scanned draft.
 Both paths use the same lookup as the
 [Phase 3 notebook](../../notebooks/03_lookup_tool/03_phase3_lookup_tool.ipynb).
 
@@ -28,7 +28,14 @@ Both paths use the same lookup as the
    Flask URL, since the HTML file and VS Code Live Server do not provide
    the lookup API.
 
-   Enter the cancer type and findings in the **Findings** tab. Gene
+   The root page uses a split editor and preview. Add `/workflow` to the
+   Flask URL for the light workspace with **Import**, **Enter findings**,
+   and **Report** tabs. The **Report** tab becomes available after a
+   successful lookup and opens with the preview and **Export PDF**. Both
+   URLs share the same session on a given port. Start separate app instances
+   on different ports to compare them with independent inputs and results.
+
+   Enter the cancer type and findings in the **Enter findings** tab. Gene
    suggestions come from the local GENIE panel coverage tables. To import
    instead, open **Import**, choose a PDF, JPEG, PNG or HEIC (including a saved
    screenshot), and click **Scan report**. To use a phone, scan the QR code
@@ -58,9 +65,18 @@ synthetic demo report for presentations and keep real reports under the
 ignored `data/reports/` folder. This app is intended for a local demo.
 
 Results show observed combinations separately from gene-level Phase 2
-evidence. The web view displays up to the first 200 combinations and gives
-the total. If more than 10,000 combinations meet the count, the app asks
-you to raise the minimum before running the lookup again.
+evidence. **Other cancer types** compares identical combinations using
+observed counts divided by jointly tested patients in each cancer.
+It lists other cancer types that meet **Min. patients** and have a higher
+observed frequency, or that meet the threshold when the selected cohort
+has no jointly tested patients. Zero observed with coverage is shown as
+0%. A small cohort has fewer than 100 jointly tested patients.
+Differences are descriptive and are not tested for statistical significance.
+
+The preview and PDF show up to 200 rows in each combination table and give
+the total. If the search finds too many combinations or comparisons,
+increase **Min. patients** and run the lookup again. The selected cancer's
+results remain available when only the cross-cancer section exceeds its limit.
 
 Run scanner tests with `.venv/bin/python -m unittest discover -s tests -v`.
 
@@ -68,4 +84,5 @@ Run scanner tests with `.venv/bin/python -m unittest discover -s tests -v`.
 After a lookup, the report preview is laid out on A4 pages. Tables that
 continue onto another page repeat their column headings. **Export PDF**
 prints those same pages, including the summary and the displayed results.
-Select **Save as PDF** in the print dialog. **Start new session** clears the current findings and results.
+Select **Save as PDF** in the print dialog. The reset action is labelled
+**New lookup** in the tabbed workspace and **New** in the split editor.

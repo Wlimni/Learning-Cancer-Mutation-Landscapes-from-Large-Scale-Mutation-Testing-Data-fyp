@@ -7,27 +7,34 @@
   <link rel="stylesheet" href="{{ url_for('static', filename='scanner.css') }}">
   <script src="{{ url_for('static', filename='phone.js') }}" defer></script>
 </head>
-<body>
+<body class="capture-page">
+{% include 'workspace_bar.html' %}
+{% include 'dna_loading.html' %}
+{% set notice = error or ('Report sent to the laptop.' if sent else '') %}
+<div id="phone-notice" class="feedback-toast{% if notice %} is-visible{% endif %}" data-tone="{{ 'error' if error else 'success' if sent else 'progress' }}">
+  <span class="notice-icon" aria-hidden="true"><span class="notice-glyph">{{ '!' if error else '' }}</span>{% include 'dna_icon.html' %}</span>
+  <p id="phone-notice-text" role="{{ 'alert' if error else 'status' }}">{{ notice }}</p>
+  <button id="dismiss-phone-notice" type="button" aria-label="Dismiss notification" hidden>×</button>
+</div>
 <main class="phone">
-  <header class="masthead">
-    <p class="project">GENIE co-mutation lookup</p>
-    <h1>{% if sent %}Report received{% elif extracting %}Reading report{% else %}Send a genomic report{% endif %}</h1>
+  <header class="phone-heading">
+    <h1 tabindex="-1">{% if expired %}Phone link unavailable{% elif sent %}Report received{% elif extracting %}Reading report{% else %}Send a genomic report{% endif %}</h1>
   </header>
-  {% if sent %}
+  {% if expired %}
+  <p>Open a new QR code from the laptop and scan it again.</p>
+  {% elif sent %}
   <p>Return to the laptop to review the findings.</p>
   {% elif extracting %}
   <p>The laptop is extracting findings.</p>
   {% else %}
-  {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
   <div class="phone-actions">
     <form action="{{ url_for('upload', token=token) }}" method="post" enctype="multipart/form-data">
       <label class="phone-picker phone-camera">
-        <span><span aria-hidden="true">📷</span> Take a photo</span>
+        <span>Take a photo</span>
         <input id="photo" name="report" type="file" accept="image/*" capture="environment" required>
       </label>
       <noscript><button type="submit">Send photo</button></noscript>
     </form>
-    <p class="choice-divider">OR</p>
     <form action="{{ url_for('upload', token=token) }}" method="post" enctype="multipart/form-data">
       <label class="phone-picker">
         <span>Choose a file</span>
@@ -35,7 +42,7 @@
       </label>
       <noscript><button type="submit">Send file</button></noscript>
     </form>
-    <p id="send-status" role="status" hidden>Uploading report…</p>
+    <p class="phone-formats">PDF, JPEG, PNG or HEIC.</p>
   </div>
   {% endif %}
 </main>

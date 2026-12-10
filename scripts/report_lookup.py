@@ -3,6 +3,7 @@ Purpose: search local GENIE data for observed subsets of report findings.
 Inputs: cancer type, reviewed findings, local GENIE files. Outputs: aggregate tables.
 Notes: Phase 2 evidence is reported separately at gene level.
 """
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import pandas as pd
@@ -30,8 +31,73 @@ def carriers_of(sub_alt: pd.DataFrame, f) -> set:
     return set(sub_alt.loc[hit, "Sample_ID"])
 
 
-def scan_report(cancer_type, driver_findings, uncertain_findings, *, subtype=None, min_observed=1, max_combinations=None):
-    """Return finding coverage, observed subsets of size >= 2, and Phase 2 gene-pair evidence."""
+def observed_subsets(carriers, samples, minimum):
+    """Yield observed subsets, pruning branches that cannot meet the count floor."""
+    active = [(feature, hits) for feature, carriers_of_feature in carriers.items()
+              if len(hits := samples & carriers_of_feature) >= minimum]
+
+    def visit(prefix, observed, start):
+        for i in range(start, len(active)):
+            feature, carriers_of_feature = active[i]
+            hits = observed & carriers_of_feature
+            if len(hits) < minimum:
+                continue
+            combination = (*prefix, feature)
+            if len(combination) >= 2:
+                yield combination, hits
+            yield from visit(combination, hits, i + 1)
+
+    return visit((), samples, 0)
+
+
+def compare_other_cancers(carriers, tested, names, selected_samples, other_types, minimum, limit):
+    """Compare identical combinations using the jointly tested cohort for each type."""
+    cohorts = defaultdict(set)
+    for sample, cancer in other_types.items():
+        cohorts[cancer].add(sample)
+    rows = []
+    for index, (combo, hits) in enumerate(observed_subsets(carriers, set(other_types), minimum)):
+        if limit is not None and index >= limit:
+            return [], True
+        counts = Counter(other_types[sample] for sample in hits)
+        if max(counts.values()) < minimum:
+            continue
+        eligible = set.intersection(*(tested[feature] for feature in combo))
+        selected_tested = len(eligible & selected_samples)
+        selected_observed = len(selected_samples.intersection(*(carriers[feature] for feature in combo)))
+        selected_pct = 100 * selected_observed / selected_tested if selected_tested else None
+
+        for cancer, observed in counts.items():
+            if observed < minimum:
+                continue
+            jointly_tested = len(eligible & cohorts[cancer])
+            if selected_tested and observed * selected_tested <= selected_observed * jointly_tested:
+                continue
+            if limit is not None and len(rows) >= limit:
+                return [], True
+            other_pct = 100 * observed / jointly_tested
+            rows.append({
+                "combination": tuple(names[feature] for feature in combo),
+                "selected_observed": selected_observed,
+                "selected_tested": selected_tested,
+                "selected_pct": selected_pct,
+                "other_cancer": cancer,
+                "other_observed": observed,
+                "other_tested": jointly_tested,
+                "other_pct": other_pct,
+            })
+
+    def sort_key(row):
+        selected_pct = row["selected_pct"]
+        difference = row["other_pct"] - selected_pct if selected_pct is not None else row["other_pct"]
+        return (selected_pct is None, -difference, -row["other_observed"], row["combination"], row["other_cancer"])
+
+    return sorted(rows, key=sort_key), False
+
+
+def scan_report(cancer_type, driver_findings, uncertain_findings, *, subtype=None, min_observed=1,
+                max_combinations=None, compare_cancers=False):
+    """Return observed subsets and gene-pair evidence, with optional cross-cancer counts."""
 
     if not isinstance(min_observed, int) or min_observed < 1:
         raise ValueError("min_observed must be a positive integer")
@@ -48,13 +114,19 @@ def scan_report(cancer_type, driver_findings, uncertain_findings, *, subtype=Non
     if not groups or any(not gene or detail == "" for gene, detail in groups):
         raise ValueError("Provide at least one valid gene or (gene, detail) finding")
 
-    patients = pd.read_parquet(PROCESSED_DIR / "clinical_tidy.parquet")
-    selected = patients["IS_REPRESENTATIVE"] & patients["CANCER_TYPE"].eq(cancer_type)
+    patients = pd.read_parquet(PROCESSED_DIR / "clinical_tidy.parquet").set_index("SAMPLE_ID")
+    representative = patients["IS_REPRESENTATIVE"]
+    selected = representative & patients["CANCER_TYPE"].eq(cancer_type)
     if subtype is not None:
         selected &= patients["CANCER_TYPE_DETAILED"].eq(subtype)
-    patients = patients.loc[selected].set_index("SAMPLE_ID")
-    if patients.empty:
+    selected_samples = set(patients.index[selected])
+    if not selected_samples:
         raise ValueError(f"No representative samples for {cancer_type!r}, subtype {subtype!r}")
+    other_types = {}
+    if compare_cancers:
+        other = representative & patients["CANCER_TYPE"].notna() & patients["CANCER_TYPE"].ne(cancer_type)
+        other_types = patients.loc[other, "CANCER_TYPE"].to_dict()
+    patients = patients.loc[patients.index.isin(selected_samples | other_types.keys())]
 
     raw = ROOT / "data" / "raw"
     mutation_targets = {f for f in groups if f[1] is not None and f[1] not in cn_states
@@ -123,34 +195,20 @@ def scan_report(cancer_type, driver_findings, uncertain_findings, *, subtype=Non
     names = {f: label(f) for f in groups}
     findings = pd.DataFrame([
         {"finding": names[f], "report_group": " + ".join(sorted(groups[f])),
-         "n_observed": len(carriers[f]), "n_tested": len(tested[f])}
+         "n_observed": len(carriers[f] & selected_samples), "n_tested": len(tested[f] & selected_samples)}
         for f in groups
     ])
 
-    # Once an intersection falls below the count floor, none of its supersets can meet it.
-    active = [f for f in groups if len(carriers[f]) >= min_observed]
     rows = []
-
-    def visit(prefix, jointly_tested, observed, start):
-        for i in range(start, len(active)):
-            f = active[i]
-            hits = observed & carriers[f]
-            if len(hits) < min_observed:
-                continue
-            combo = (*prefix, f)
-            eligible = jointly_tested & tested[f]
-            if len(combo) >= 2:
-                if max_combinations is not None and len(rows) >= max_combinations:
-                    raise ValueError(
-                        f"More than {max_combinations:,} combinations meet this count. "
-                        "Increase the minimum patients observed and try again."
-                    )
-                rows.append((len(combo), tuple(names[x] for x in combo), len(hits), len(eligible),
-                             100 * len(hits) / len(eligible)))
-            visit(combo, eligible, hits, i + 1)
-
-    all_patients = set(patients.index)
-    visit((), all_patients, all_patients, 0)
+    for combo, hits in observed_subsets(carriers, selected_samples, min_observed):
+        if max_combinations is not None and len(rows) >= max_combinations:
+            raise ValueError(
+                f"More than {max_combinations:,} combinations meet this count. "
+                "Increase the minimum patients observed and try again."
+            )
+        eligible = selected_samples.intersection(*(tested[feature] for feature in combo))
+        rows.append((len(combo), tuple(names[feature] for feature in combo), len(hits), len(eligible),
+                     100 * len(hits) / len(eligible)))
     observed_combos = pd.DataFrame(rows, columns=["size", "combination", "n_observed", "n_tested", "pct"])
     observed_combos = observed_combos.sort_values(["size", "n_observed", "pct"], ascending=[True, False, False])
 
@@ -159,5 +217,10 @@ def scan_report(cancer_type, driver_findings, uncertain_findings, *, subtype=Non
     matched = (pairs["Cancer_Type"].eq(cancer_type) & pairs["interaction_candidate"]
                & pairs["Gene_A"].isin(genes) & pairs["Gene_B"].isin(genes))
     evidence = pairs.loc[matched, ["Gene_A", "Gene_B", "direction", "q_value", "replicated"]]
-    return {"findings": findings, "combinations": observed_combos,
-            "phase2_pairs": evidence.sort_values("q_value").reset_index(drop=True)}
+    result = {"findings": findings, "combinations": observed_combos,
+              "phase2_pairs": evidence.sort_values("q_value").reset_index(drop=True)}
+    if compare_cancers:
+        result["other_cancers"], result["other_cancers_limited"] = compare_other_cancers(
+            carriers, tested, names, selected_samples, other_types, min_observed, max_combinations,
+        )
+    return result

@@ -3,11 +3,32 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>GENIE · Report Editor</title>
+  <title>{{ 'Genomic report lookup | GENIE' if layout == 'workflow' else 'GENIE · Report Editor' }}</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='scanner.css') }}">
   <script src="{{ url_for('static', filename='desktop.js') }}" defer></script>
 </head>
-<body class="editor">
+<body class="editor" data-layout="{{ layout }}">
+{% if layout == 'workflow' %}{% include 'workspace_bar.html' %}{% endif %}
+<div id="feedback-toast" class="feedback-toast">
+  {% if layout == 'workflow' %}<span id="toast-icon" aria-hidden="true"><span class="notice-glyph"></span>{% include 'dna_icon.html' %}</span>{% endif %}
+  <p id="toast-message"{% if layout == 'split' %} role="alert" aria-atomic="true"{% endif %}></p>
+  <button id="dismiss-toast" type="button" aria-label="Dismiss notification" hidden>×</button>
+</div>
+{% if layout == 'workflow' %}
+{% include 'dna_loading.html' %}
+<p id="lookup-announcement" class="sr-only" role="status"></p>
+<p id="error-announcement" class="sr-only" role="alert"></p>
+<dialog id="reset-dialog" aria-labelledby="reset-title" aria-describedby="reset-description">
+  <form method="dialog">
+    <h2 id="reset-title">Start a new lookup?</h2>
+    <p id="reset-description">The current findings and report will be cleared from this session.</p>
+    <div class="dialog-actions">
+      <button type="submit" value="cancel" class="ep-ghost" autofocus>Cancel</button>
+      <button type="submit" value="reset" class="ep-primary">Start new lookup</button>
+    </div>
+  </form>
+</dialog>
+{% endif %}
 <div id="ep-shell">
 
   <!-- ═════════ Left panel: inputs ═════════ -->
@@ -15,16 +36,23 @@
     <div id="ep-drag" title="Drag to resize"></div>
     <div id="ep-inner">
       <header class="ep-hd">
-        <div class="ep-logo">GENIE · Co-mutation lookup</div>
+        <div class="ep-logo">{{ 'AACR Project GENIE' if layout == 'workflow' else 'GENIE · Co-mutation lookup' }}</div>
         <div class="ep-hd-row">
-          <div class="ep-title">Genomic report editor</div>
-          <button id="reset" class="ep-ghost" type="button" title="Clear everything and start over">↻ New</button>
+          <h1 class="ep-title">{{ 'Genomic report lookup' if layout == 'workflow' else 'Genomic report editor' }}</h1>
+          <button id="reset" class="ep-ghost" type="button">
+            {% if layout == 'workflow' %}
+            <svg class="control-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg> New lookup
+            {% else %}↻ New{% endif %}
+          </button>
         </div>
-        <p id="status" role="status" class="status">Import a report or enter findings manually.</p>
+        <p id="status" role="status" class="status" {% if layout == 'workflow' %}hidden{% endif %}>Import a report or enter findings manually.</p>
+        {% if layout == 'workflow' %}<p id="reset-error" class="error" hidden></p>{% endif %}
         <div class="ep-tabs" role="tablist" aria-label="Editor sections">
           <button class="ep-tab ep-on" id="tab-import" role="tab" type="button" aria-selected="true" aria-controls="pane-import" data-t="import">Import</button>
-          <span class="ep-tab-or" aria-hidden="true">OR</span>
-          <button class="ep-tab" id="tab-findings" role="tab" type="button" aria-selected="false" aria-controls="pane-findings" data-t="findings">Enter findings</button>
+          <button class="ep-tab" id="tab-findings" role="tab" type="button" aria-selected="false" aria-controls="pane-findings" data-t="findings" tabindex="-1">Enter findings</button>
+          {% if layout == 'workflow' %}
+          <button class="ep-tab" id="tab-report" role="tab" type="button" aria-selected="false" aria-controls="pane-report" aria-disabled="true" data-t="report" tabindex="-1">Report</button>
+          {% endif %}
         </div>
       </header>
 
@@ -32,27 +60,33 @@
         <!-- IMPORT -->
         <section class="ep-pane ep-on" id="pane-import" role="tabpanel" aria-labelledby="tab-import">
           <form id="upload-form" hidden>
-            <div class="ep-sec" id="laptop-heading">From this laptop</div>
+            <h2 class="ep-sec" id="laptop-heading">From this laptop</h2>
             <fieldset id="upload-fields" aria-labelledby="laptop-heading">
               <label class="ep-drop" for="report-file">
-                <span class="ep-drop-icon" aria-hidden="true">⇪</span>
+                <span class="ep-drop-icon" aria-hidden="true">{% if layout == 'workflow' %}<svg class="control-icon" viewBox="0 0 24 24"><path d="M12 16V4m-4 4 4-4 4 4M5 16v4h14v-4"/></svg>{% else %}⇪{% endif %}</span>
                 <span class="ep-drop-text"><strong>Choose a PDF or image</strong><span id="selected-report" class="ep-drop-sub" aria-live="polite">PDF, JPEG, PNG or HEIC.</span></span>
                 <input id="report-file" type="file" accept=".pdf,.jpg,.jpeg,.png,.heic,.heif,application/pdf,image/jpeg,image/png,image/heic,image/heif">
               </label>
               <button id="scan-report" type="submit" class="ep-primary" disabled>Scan report</button>
             </fieldset>
-            <p id="upload-error" class="error" role="alert" hidden></p>
+            <p id="upload-error" class="error" hidden></p>
           </form>
 
           <div id="phone-intake" hidden>
-            <div class="ep-sec">From your phone</div>
+            <h2 class="ep-sec">From your phone</h2>
             <p id="phone-help" class="ep-help">Scan on the same Wi-Fi.</p>
             <a id="phone-link" href="#" aria-label="Open the phone upload page">
               <img id="qr" alt="QR code for the phone upload page" width="136" height="136">
             </a>
+            {% if layout == 'workflow' %}<button id="renew-phone-link" class="ep-ghost" type="button" hidden>Get a new QR code</button>{% endif %}
           </div>
 
           <p id="import-done" class="ep-note" hidden>Import step done. Continue in the Findings tab.</p>
+          {% if layout == 'workflow' %}
+          <div class="manual-entry">
+            <button id="edit-findings" class="ep-ghost" type="button">Or enter findings manually</button>
+          </div>
+          {% endif %}
         </section>
 
         <!-- FINDINGS -->
@@ -62,22 +96,22 @@
               <button id="import-draft" type="button" class="ep-warn" hidden>Replace fields with scanned findings</button>
               <p id="review-note" class="ep-note" role="status" hidden></p>
 
-              <div class="ep-sec">Search settings</div>
+              <h2 class="ep-sec">Search settings</h2>
               <div class="ep-r2">
                 <div class="ep-f">
-                  <label for="cancer">GENIE cancer type</label>
-                  <input id="cancer" name="cancer_type" list="cancer-types" placeholder="e.g. Glioma" maxlength="100" autocomplete="off" required>
+                  <label for="cancer"{% if layout == 'workflow' %} class="sr-only"{% endif %}>GENIE cancer type</label>
+                  <input id="cancer" name="cancer_type" list="cancer-types" placeholder="{{ 'GENIE cancer type' if layout == 'workflow' else 'e.g. Glioma' }}" maxlength="100" autocomplete="off" required>
                 </div>
                 <div class="ep-f">
-                  <label for="minimum">Min. patients</label>
-                  <input id="minimum" type="number" min="1" max="10000" value="1" required>
+                  <label for="minimum"{% if layout == 'workflow' %} class="sr-only"{% endif %}>Min. patients{% if layout == 'workflow' %} (default 1){% endif %}</label>
+                  <input id="minimum" type="number" min="1" max="10000" {% if layout == 'workflow' %}placeholder="Min. patients"{% else %}value="1" required{% endif %}>
                 </div>
               </div>
               <datalist id="cancer-types"></datalist>
               <datalist id="gene-options"></datalist>
 
-              <div class="ep-sec findings-heading">Findings</div>
-              <p class="ep-help" id="finding-help">One row per finding. Alteration is a protein change like R273H or a copy-number change like LOSS. Leave it blank to search the whole gene.</p>
+              <h2 class="ep-sec findings-heading">Genomic findings</h2>
+              <p class="ep-help" id="finding-help">{% if layout == 'workflow' %}Enter at least two distinct findings, one per row. Use an alteration such as R273H or LOSS, or leave it blank to search by gene.{% else %}One row per finding. Alteration is a protein change like R273H or a copy-number change like LOSS. Leave it blank to search the whole gene.{% endif %}</p>
               <div id="finding-rows"></div>
               <button id="add-finding" class="ep-badd" type="button">+ Add finding</button>
             </section>
@@ -85,21 +119,36 @@
         </form>
       </div>
 
-      <footer class="ep-ft">
+      <footer id="lookup-actions" class="ep-ft" {% if layout == 'workflow' %}hidden{% endif %}>
         <button id="run" form="review-form" class="ep-bpdf" type="submit" disabled><span class="lookup-light" aria-hidden="true"></span><span id="run-label">Run GENIE lookup</span></button>
-        <p id="error" role="alert" class="error" hidden></p>
-        <button id="export-pdf" class="ep-bpdf" type="button" disabled hidden><span class="lookup-light export-light" aria-hidden="true"></span>Export PDF</button>
+        <p id="error" class="error" hidden></p>
+        {% if layout == 'split' %}<button id="export-pdf" class="ep-bpdf" type="button" disabled hidden><span class="lookup-light export-light" aria-hidden="true"></span>Export PDF</button>{% endif %}
       </footer>
     </div>
   </aside>
 
-  <!-- ═════════ Right: live report preview ═════════ -->
+  {% if layout == 'workflow' %}
+  <section id="lookup-progress" class="lookup-progress" aria-label="Lookup progress" hidden>
+    <div id="lookup-skeleton" class="lookup-skeleton" aria-hidden="true" hidden>
+      <div class="skeleton-banner"></div>
+      <div class="skeleton-summary"><span></span><span></span><span></span></div>
+      <div class="skeleton-lines"><span></span><span></span><span></span></div>
+    </div>
+  </section>
+  <section id="pane-report" role="tabpanel" aria-labelledby="tab-report" hidden>
+    <div class="report-tools">
+      <h2>Lookup report</h2>
+      <button id="export-pdf" class="ep-bpdf" type="button" disabled hidden>
+        <svg class="control-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v12m-4-4 4 4 4-4M5 18v2h14v-2"/></svg> Export PDF
+      </button>
+    </div>
+  {% endif %}
   <main id="ep-report" class="stage" tabindex="0" aria-label="Report preview">
     <article class="page">
       <div class="report-body">
         <header class="page-head">
           <div class="head-text">
-            <div class="brand">Co-mutation lookup</div>
+            <div class="brand">{% include 'dna_icon.html' %} Co-mutation lookup</div>
             <h1 id="review-title">GENIE Lookup Report</h1>
           </div>
           <img src="{{ url_for('static', filename='aacr-project-genie.jpg') }}" class="head-logo" width="847" height="226" alt="AACR Project GENIE dataset">
@@ -132,12 +181,21 @@
       </footer>
     </article>
   </main>
+  {% if layout == 'workflow' %}</section>{% endif %}
 </div>
 
 <template id="finding-row">
   <div class="finding-row" role="group">
-    <label class="f-gene"><span>Gene</span><input class="gene" list="gene-options" maxlength="30" placeholder="TP53" autocomplete="off" spellcheck="false"></label>
-    <label class="f-alt"><span>Alteration (optional)</span><input class="alteration" maxlength="40" placeholder="R273H" autocomplete="off" spellcheck="false"></label>
+    {% if layout == 'workflow' %}
+    <div class="f-gene gene-picker">
+      <input class="gene" aria-label="Gene" list="gene-options" maxlength="30" placeholder="Gene" autocomplete="off" spellcheck="false">
+      <button class="pick-gene" type="button" aria-label="Show gene options"><svg class="control-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 9 5 5 5-5"/></svg></button>
+    </div>
+    <input class="f-alt alteration" aria-label="Alteration (optional)" maxlength="40" placeholder="Alteration (optional)" autocomplete="off" spellcheck="false">
+    {% else %}
+    <label class="f-gene"><span>Gene</span><input class="gene" list="gene-options" maxlength="30" placeholder="e.g. TP53" autocomplete="off" spellcheck="false"></label>
+    <label class="f-alt"><span>Alteration (optional)</span><input class="alteration" maxlength="40" placeholder="Optional" autocomplete="off" spellcheck="false"></label>
+    {% endif %}
     <div class="f-group" role="group" aria-label="Report group">
       <label class="seg seg-driver"><input type="radio" class="grp" value="driver"><span>Driver</span></label>
       <label class="seg seg-uncertain"><input type="radio" class="grp" value="uncertain"><span>Uncertain</span></label>

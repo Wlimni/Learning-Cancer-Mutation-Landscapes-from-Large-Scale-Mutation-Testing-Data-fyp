@@ -18,6 +18,72 @@ from scripts.report_scanner.extract import parse_findings
 
 
 class ScannerTests(unittest.TestCase):
+    def test_both_editor_layouts_render_the_shared_lookup(self):
+        client = create_app("127.0.0.1", 5050).test_client()
+        for path, layout in (("/", b'split'), ("/workflow", b'workflow')):
+            with self.subTest(path=path):
+                response = client.get(path)
+                self.assertEqual(response.status_code, 200)
+                self.assertIn(b'data-layout="' + layout + b'"', response.data)
+                self.assertIn(b'id="review-form"', response.data)
+                self.assertIn(b'id="feedback-toast"', response.data)
+                if path == "/workflow":
+                    self.assertRegex(response.data, rb'id="tab-report"[^>]+aria-disabled="true"')
+                    self.assertNotIn(b'id="report-hint"', response.data)
+                    self.assertIn(b'id="lookup-progress"', response.data)
+                    self.assertLess(response.data.index(b'id="pane-report"'),
+                                    response.data.index(b'id="export-pdf"'))
+                else:
+                    self.assertNotIn(b'id="tab-report"', response.data)
+
+    def test_cross_cancer_comparison_preserves_zero_and_missing_coverage(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            raw = root / "data/raw"
+            raw.mkdir(parents=True)
+            patients = [
+                ("g1", "Glioma", "glioma_panel"), ("g2", "Glioma", "glioma_panel"),
+                ("l1", "Lung", "full_panel"), ("l2", "Lung", "full_panel"),
+                ("b1", "Breast", "full_panel"), ("b2", "Breast", "full_panel"),
+                ("b3", "Breast", "full_panel"), ("b4", "Breast", "full_panel"),
+            ]
+            clinical = pd.DataFrame(patients, columns=["SAMPLE_ID", "CANCER_TYPE", "SEQ_ASSAY_ID"])
+            clinical.assign(IS_REPRESENTATIVE=True, MUT_TESTED=True).to_parquet(root / "clinical_tidy.parquet")
+            pd.DataFrame([
+                ("glioma_panel", "ABC"), ("glioma_panel", "BCD"), ("glioma_panel", "DEF"),
+                ("full_panel", "ABC"), ("full_panel", "BCD"), ("full_panel", "CDE"), ("full_panel", "DEF"),
+            ], columns=["SEQ_ASSAY_ID", "Hugo_Symbol"]).to_parquet(root / "panel_gene_coverage.parquet")
+            calls = [("g1", "ABC"), ("g1", "DEF"), ("l1", "ABC"), ("l1", "BCD"), ("l1", "CDE"),
+                     ("l1", "DEF"), ("l2", "ABC"), ("l2", "DEF"),
+                     ("b1", "ABC"), ("b1", "DEF"), ("b1", "CDE"), ("b2", "BCD")]
+            pd.DataFrame(calls, columns=["Tumor_Sample_Barcode", "Hugo_Symbol"]).assign(
+                HGVSp_Short="p.A1V", Mutation_Status="Somatic",
+            ).to_csv(raw / "data_mutations_extended.txt", sep="\t", index=False)
+            pd.DataFrame({
+                "Cancer_Type": pd.Series(dtype=str), "interaction_candidate": pd.Series(dtype=bool),
+                "Gene_A": [], "Gene_B": [], "direction": [], "q_value": [], "replicated": [],
+            }).to_parquet(root / "comutation_pairs.parquet")
+            findings = [(gene, "A1V") for gene in ["ABC", "BCD", "CDE", "DEF"]]
+            with patch.multiple(report_lookup, ROOT=root, PROCESSED_DIR=root):
+                current = report_lookup.scan_report("Glioma", findings, [])
+                compared = report_lookup.scan_report("Glioma", findings, [], compare_cancers=True)
+                filtered = report_lookup.scan_report("Glioma", findings, [], compare_cancers=True, min_observed=2)
+                limited = report_lookup.scan_report("Glioma", findings, [], compare_cancers=True, max_combinations=1)
+            pd.testing.assert_frame_equal(current["combinations"], compared["combinations"])
+            pd.testing.assert_frame_equal(current["findings"], compared["findings"])
+            rows = {(r["combination"], r["other_cancer"]): r for r in compared["other_cancers"]}
+            zero = rows[("ABC A1V", "BCD A1V"), "Lung"]
+            self.assertEqual((zero["selected_observed"], zero["selected_tested"], zero["selected_pct"]), (0, 2, 0))
+            self.assertEqual((zero["other_observed"], zero["other_tested"], zero["other_pct"]), (1, 2, 50))
+            missing = rows[("ABC A1V", "BCD A1V", "CDE A1V"), "Lung"]
+            self.assertEqual((missing["selected_tested"], missing["selected_pct"]), (0, None))
+            higher = rows[("ABC A1V", "DEF A1V"), "Lung"]
+            self.assertEqual((higher["selected_pct"], higher["other_pct"]), (50, 100))
+            self.assertNotIn((("ABC A1V", "DEF A1V"), "Breast"), rows)
+            self.assertEqual(filtered["other_cancers"], [higher])
+            self.assertEqual(limited["other_cancers"], [])
+            self.assertTrue(limited["other_cancers_limited"])
+
     def test_two_columns_and_directional_copy_number(self):
         report = "\n".join([
             "SUMMARY OF GENOMIC FINDINGS",
@@ -75,18 +141,25 @@ class ScannerTests(unittest.TestCase):
         pairing = client.get("/api/status").get_json()["pairing"]
         body = {"pairing": pairing, "cancer_type": "Glioma", "drivers": "TP53 R273H",
                 "uncertain": "NF1", "min_observed": 1}
+        cross_cancer = [{"selected_pct": None, "other_observed": i} for i in range(1, 202)]
         tables = {"findings": pd.DataFrame(), "phase2_pairs": pd.DataFrame(),
-                  "combinations": pd.DataFrame({"n_observed": range(1, 202)})}
-        with patch("scripts.report_scanner.app.scan_report", return_value=tables), \
+                  "combinations": pd.DataFrame({"n_observed": range(1, 202)}),
+                  "other_cancers": cross_cancer, "other_cancers_limited": False}
+        with patch("scripts.report_scanner.app.scan_report", return_value=tables) as scan_report, \
              patch("scripts.report_scanner.app.Thread", side_effect=lambda target, args, daemon:
                    type("Worker", (), {"start": lambda self: target(*args)})()):
             self.assertEqual(client.post("/api/lookup", json=body).status_code, 202)
+        self.assertTrue(scan_report.call_args.kwargs["compare_cancers"])
         report = client.get("/api/report")
         self.assertEqual(report.status_code, 200)
         self.assertIn("attachment", report.headers["Content-Disposition"])
         self.assertEqual(report.get_json()["cancer_type"], "Glioma")
         self.assertEqual(len(report.get_json()["combinations"]), 201)
-        self.assertEqual(len(client.get("/api/status").get_json()["results"]["combinations"]), 200)
+        self.assertEqual(report.get_json()["other_cancers"], cross_cancer)
+        preview = client.get("/api/status").get_json()["results"]
+        self.assertEqual(len(preview["combinations"]), 200)
+        self.assertEqual(len(preview["other_cancers"]), 200)
+        self.assertEqual(preview["total_other_cancers"], 201)
         self.assertEqual(client.get("/api/report", environ_overrides={"REMOTE_ADDR": "192.0.2.12"}).status_code, 403)
         client.post("/api/reset", json={})
         self.assertEqual(client.get("/api/report").status_code, 409)
